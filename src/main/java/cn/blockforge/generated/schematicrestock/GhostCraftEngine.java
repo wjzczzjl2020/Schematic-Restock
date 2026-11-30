@@ -118,12 +118,19 @@ public final class GhostCraftEngine {
         /** r22：物理复扫确认<b>箱里明明还有货</b>，但一件都取不出来（容器只读/瞬时拒取）。
          *  这跟「查无配方」是两码事，必须分开报——冒领 NO_RECIPE 会把玩家引去加工原料，
          *  而真相是那一箱根本掏不动。 */
-        CHEST_LOCKED;
+        CHEST_LOCKED,
+        /**
+         * <b>1.1.0 幽灵去皮</b>：去皮映射有、箱里也有未去皮原木，但玩家主物品栏 36 格 + 副手里
+         * 没有符合条件的斧子（原版木/石/铁/金斧可用尽或没有；钻石/下界合金/模组斧剩余耐久不足，
+         * 保护线见 {@code SR.STRIP_PROTECT_MIN_REMAIN}）。与配方无关，单独报。
+         */
+        NO_AXE;
 
         public String label() {
             switch (this) {
-                case NO_RECIPE: return "没有工作台/石切配方（需工具加工的方块，如去皮原木）";
+                case NO_RECIPE: return "没有工作台/石切配方，幽灵去皮也补不上（箱里没未去皮原木或斧子不合规则）";
                 case CHEST_LOCKED: return "箱里有现货但容器取不出来（见幽灵日志的实扫行）";
+                case NO_AXE: return "幽灵去皮缺合格斧子（原版木/石/铁/金斧允许用断；钻石/下界合金/模组斧需剩余耐久 ≥ 51）";
                 case NO_MATERIAL: return "箱子里凑不齐原料";
                 case TOO_DEEP: return "合成链超过 " + ModConfig.craftMaxDepth() + " 层";
                 case UNSAFE_RECIPE: return "配方复核未通过（matches 不过 / 有回吐物 / 产出对不上）";
@@ -329,9 +336,10 @@ public final class GhostCraftEngine {
                 bad.finished = true;
                 GhostDebug.line("      [NO_RECIPE] " + targetId
                         + "：配方索引里没有任何工作台/石切配方产出它 —— 这不是材料不够，"
-                        + "是原版/模组根本没给这条路（去皮原木要拿斧子加工）。"
+                        + "是原版/模组根本没给这条路（若 1.1.0 的幽灵去皮也没能补上，"
+                        + "要么箱里没未去皮原木，要么斧子不合规则）。"
                         + "直接跳过，<b>不查库存、不展开递归、不消耗任何预算</b>");
-                GhostDebug.detail("查无配方 " + targetId + "：无工作台/石切配方（如去皮原木这类需工具加工）");
+                GhostDebug.detail("查无配方 " + targetId + "：无工作台/石切配方，去皮路径也已试尽或不适用");
                 return bad;
             }
 

@@ -62,7 +62,8 @@ public final class ClientEvents {
     private static int progMoved = 0;
     private static int progSkipped = 0;
     private static int progCraft = 0;   // 已推进的幽灵合成手数
-    /** r14：会话阶段。0 = 阶段 A 搬运现成物资，1 = 阶段 B 递归合成（HUD 上直接写出来）。 */
+    /** r14：会话阶段。0 = 阶段 A 搬运现成物资，1 = 阶段 B 递归合成（HUD 上直接写出来）；
+     *  <b>1.1.0 起 2 = 幽灵去皮</b>（协议号未动，只新增这一个取值）。 */
     private static int progPhase = 0;
     /** r14：已经判定「查无工作台配方」的种类数（去皮原木这类）。 */
     private static int progNoRecipe = 0;
@@ -646,8 +647,10 @@ public final class ClientEvents {
         if (running) {
             // r14：把当前走的是哪一阶段写明 —— 阶段 A 只搬现成的，阶段 B 才开始算配方，
             // 玩家看到「阶段 B」就知道现成物资已经全部到手了。
+            // 1.1.0：阶段号 2 = 幽灵去皮（搬运之后、合成之前的一轮，全程不碰世界方块）。
             line2 = Txt.s("hud.running",
-                    progPhase == 0 ? Txt.s("hud.phase_a") : Txt.s("hud.phase_b"),
+                    progPhase == 0 ? Txt.s("hud.phase_a")
+                            : (progPhase == 2 ? Txt.s("hud.phase_strip") : Txt.s("hud.phase_b")),
                     progDone, progTotal, progMoved)
                     + (progCraft > 0 ? " · " + Txt.s("hud.craft", progCraft) : "")
                     + (progNoRecipe > 0 ? " · " + Txt.s("hud.norec", progNoRecipe) : "");

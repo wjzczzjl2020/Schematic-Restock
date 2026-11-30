@@ -176,7 +176,9 @@ public final class TakeoverEngine {
                 // r28：退服这一路除了撤幽灵合成的挂账，还要把会话自己的大集合就地清空
                 // （搬队列/合成队列/账本/索引都攥着 ItemStack 与 BlockPos 列表，
                 //   服主长期开服、玩家频繁进出时不能只指望 GC 恰好没有别的引用攥着 Session）。
-                if (s != null) { s.abandonCraft(); s.wipe(); }
+                // 1.1.0：清空之前先把 limbo 回投进输出箱/材料箱——"未交付的物品不能直接清空"
+                //         （用户口径，覆盖去皮/合成两条挂账来源）。
+                if (s != null) { s.abandonCraft(); s.flushOnExit(); s.wipe(); }
             }
         }
     }
@@ -187,13 +189,19 @@ public final class TakeoverEngine {
         if (event.getEntity() instanceof ServerPlayer sp) {
             synchronized (SESSIONS) {
                 Session s = SESSIONS.remove(sp.getUUID());
-                if (s != null) { s.abandonCraft(); s.wipe(); }   // r28：同上，换维度也彻底清一遍
+                // 1.1.0：同 onLogout——先回投挂账再彻底清（换维度时旧世界的标记箱仍可写，
+                // 玩家背包反而不可靠：新维度的背包对象马上要重载，故这里只投容器不投背包）。
+                if (s != null) { s.abandonCraft(); s.flushOnExit(); s.wipe(); }   // r28：同上，换维度也彻底清一遍
             }
         }
     }
 
-    /** 会话走的是哪一阶段（HUD 与日志都显示，玩家一眼知道现在在搬运还是在合成）。 */
-    enum Phase { MOVE, CRAFT }
+    /**
+     * 会话走的是哪一阶段（HUD 与日志都显示，玩家一眼知道现在在搬运、去皮还是合成）。
+     * <b>1.1.0 起三阶段</b>：A 搬运 → 幽灵去皮（可跳过）→ B 合成；
+     * 网络阶段号沿用 0=搬运、1=合成，新增 2=去皮（协议号与载荷字段一概不动）。
+     */
+    enum Phase { MOVE, STRIP, CRAFT }
 
     // ---------------- 会话 ----------------
 
@@ -202,8 +210,20 @@ public final class TakeoverEngine {
         final Result result = new Result();
         /** 阶段 A 的搬运队列（轮转：一步没搬完的排到队尾）。 */
         final ArrayDeque<Task> moveQueue = new ArrayDeque<>();
-        /** 阶段 A 榨干现货仍然缺的那些 —— 阶段 B 的输入。 */
+        /** 阶段 A 榨干现货仍然缺的那些 —— 去皮/阶段 B 的输入。 */
         final List<Task> toCraft = new ArrayList<>();
+        /**
+         * 幽灵去皮队列（<b>1.1.0 新增</b>，阶段 A 与阶段 B 之间的插队轮）：
+         * 只装「在 {@link StripMap} 反查表上、箱里没成品现货」的品种，轮转推进。
+         */
+        final ArrayDeque<Task> stripQueue = new ArrayDeque<>();
+        /** 去皮分流是否已经做过（一个会话只分流一次，衔接期退回的现货不再回去重跑）。 */
+        boolean stripPlanned;
+        /**
+         * 本会话已确认"手上没有合格斧子"（1.1.0）：置位后剩余去皮任务<b>立即放行</b>给
+         * 后续路径，不再逐种重复扫 37 格背包空转（用户口径：确定性失败不许反复排队）。
+         */
+        boolean stripNoAxe;
         /** 阶段 B 的合成队列（同样轮转，谁算不动都不挡住别人）。 */
         final ArrayDeque<Task> craftQueue = new ArrayDeque<>();
         final List<BlockPos> marks;
@@ -372,9 +392,11 @@ public final class TakeoverEngine {
             for (Task t : moveQueue) t.job = null;
             for (Task t : toCraft) t.job = null;
             for (Task t : craftQueue) t.job = null;
+            for (Task t : stripQueue) { t.job = null; t.stripSources = null; }
             moveQueue.clear();
             toCraft.clear();
             craftQueue.clear();
+            stripQueue.clear();
             limbo.clear();
             placed.clear();
             reserved.clear();
@@ -446,6 +468,7 @@ public final class TakeoverEngine {
             }
 
             if (phase == Phase.MOVE) return advanceMove();
+            if (phase == Phase.STRIP) return advanceStrip();
             return advanceCraft();
         }
 
@@ -463,7 +486,19 @@ public final class TakeoverEngine {
                     GhostDebug.line("══ 阶段 A 收尾：交棒阶段 B，续跑衔接时压队的 " + craftQueue.size() + " 种合成任务");
                     return false;
                 }
-                if (toCraft.isEmpty()) return craftQueue.isEmpty();     // 真的一种都不剩，收工
+                if (toCraft.isEmpty() && stripQueue.isEmpty()) return craftQueue.isEmpty();   // 真的一种都不剩，收工
+                // 1.1.0：搬运与合成之间插一轮幽灵去皮。只有"缺口品种且反查表上有去皮映射"的进
+                // 去皮队列；一种都没有（或配置关了）当场直接落回原路（startCraftPhase），
+                // 时序与旧版两阶段完全一致。
+                if (!stripPlanned) {
+                    startStripPhase();
+                    if (phase == Phase.STRIP) return false;
+                    if (phase == Phase.MOVE) {
+                        // 落回 startCraftPhase 后衔接期又捞回了现货：继续搬（去皮分流已做过，不重跑）
+                        return moveQueue.isEmpty() && stripQueue.isEmpty() && craftQueue.isEmpty();
+                    }
+                    return craftQueue.isEmpty() && stripQueue.isEmpty();
+                }
                 startCraftPhase();
                 // r22：实扫捞回了现货 → 阶段没换，继续搬运，绝不能在这里当"干完了"收场
                 if (phase == Phase.MOVE) return moveQueue.isEmpty() && craftQueue.isEmpty();
@@ -600,6 +635,149 @@ public final class TakeoverEngine {
             }
             // 索引里有货的格子全榨干了还缺 → 差额交给阶段 B
             task.craftDue = true;
+        }
+
+        // ==================== 幽灵去皮阶段（1.1.0，A→B 之间的插队轮） ====================
+
+        /**
+         * 阶段 A 交棒点：把「缺口仍在、且真实存在去皮映射」的品种分流进去皮队列。
+         *
+         * <p>分流不查库存、不验斧子——那是逐 tick 推进时每件现做的事实核验；这里只做
+         * 一次哈希命中。没有任何可去皮品种（或开关关闭）就当场直接走原
+         * {@link #startCraftPhase()}，两阶段时序与旧版一致。</p>
+         */
+        private void startStripPhase() {
+            stripPlanned = true;
+            if (!ModConfig.ghostStripEnabled()) {
+                GhostDebug.line("══ 幽灵去皮已关闭（restock.ghostStrip=false），阶段 A 直接交棒阶段 B");
+                startCraftPhase();
+                return;
+            }
+            java.util.Map<Item, java.util.List<Item>> map = StripMap.rebuild();
+            int due = 0;
+            for (Iterator<Task> it = toCraft.iterator(); it.hasNext(); ) {
+                Task t = it.next();
+                if (t.need <= 0) continue;
+                java.util.List<Item> srcs = map.get(t.probe.getItem());
+                if (srcs == null || srcs.isEmpty()) continue;      // 不在实际去皮映射上：走原有配方判定
+                t.stripSources = srcs;
+                it.remove();
+                stripQueue.addLast(t);
+                due++;
+            }
+            if (due == 0) {
+                GhostDebug.line("══ 缺口里没有可由斧子去皮补齐的品种（去皮映射表 " + map.size()
+                        + " 种无一命中），阶段 A 直接交棒阶段 B");
+                startCraftPhase();
+                return;
+            }
+            result.stripTried = true;
+            phase = Phase.STRIP;
+            GhostDebug.line("══ 幽灵去皮开工：" + due + " 种缺口有去皮映射，从已标记材料箱取未去皮原木、"
+                    + "用身上的斧子逐件内存转换（不开 GUI、不碰世界方块；单 tick 上限 "
+                    + SR.STRIP_MAX_PER_TICK + " 件 / " + (SR.STRIP_TICK_BUDGET_NS / 1_000_000L) + "ms；"
+                    + "原版木/石/铁/金斧允许损耗至损坏，钻石/下界合金/模组斧要求剩余耐久 ≥ "
+                    + (SR.STRIP_PROTECT_MIN_REMAIN + 1) + "）");
+        }
+
+        /** 去皮队列轮转：一 tick 推进一个品种一手，没推完排队尾，谁都不挡住谁（与 A/B 同纪律）。 */
+        private boolean advanceStrip() {
+            Task t = stripQueue.poll();
+            if (t == null) {
+                // 队列排空：残余品种都已在 routeAfterStrip 里退回 toCraft / 结清，走原配方闸门
+                GhostDebug.line("══ 幽灵去皮收轮：转换交付 " + result.strippedCredited + " 件（已计投料账本）"
+                        + "，断斧 " + result.axeBroken + " 把；剩余缺口交阶段 B");
+                startCraftPhase();
+                if (phase == Phase.MOVE) return moveQueue.isEmpty() && craftQueue.isEmpty();
+                return craftQueue.isEmpty() && stripQueue.isEmpty();
+            }
+            if (t.need <= 0) { closeTask(t); return false; }
+            if (stripNoAxe) {            // 已确认无合格斧子：放行，不再空转
+                routeAfterStrip(t, GhostCraftEngine.Reason.NO_AXE);
+                return false;
+            }
+            GhostStripEngine.Job job = GhostStripEngine.job(t.id, t.probe.getItem(), t.stripSources, t.need);
+            if (job == null) {           // 参数不齐（理论上不发生）：直接放行给后续路径
+                routeAfterStrip(t, GhostCraftEngine.Reason.NO_MATERIAL);
+                return false;
+            }
+            GhostStripEngine.Outcome oc;
+            try {
+                oc = GhostStripEngine.step(this, job);
+            } catch (Throwable ex) {
+                // 引擎内部对"已提取之后"的每一步都有挂账兜底；这里防的是循环控制层面的意外。
+                // job.remaining 反映真实抵账数，缺的那几件放行给后续路径，绝不重复取料。
+                GhostDebug.throwAt("幽灵去皮 step(" + t.id + ")", ex);
+                t.need = job.remaining();
+                routeAfterStrip(t, GhostCraftEngine.Reason.STUCK);
+                return false;
+            }
+            t.need = job.remaining();
+            result.strippedUnits += oc.units();
+            result.strippedCredited += oc.credited();
+            result.axeBroken += oc.axeBroken();
+            result.stripConsumed += oc.consumed();
+            if (oc.halt() == GhostStripEngine.Halt.NO_AXE) stripNoAxe = true;
+            if (t.need <= 0) { closeTask(t); return false; }
+
+            switch (oc.halt()) {
+                case NONE:
+                    // 批次/时间上限到了但仍可续（或刚补齐）：排回队尾，不算改期、不计次
+                    stripQueue.addLast(t);
+                    return false;
+                case DEFER:
+                    if (++t.stripRetries <= SR.MAX_STEP_RETRIES) {
+                        GhostDebug.line("      " + t.id + "：去皮这手没取到货（箱子刚被动过），排队尾续 "
+                                + t.stripRetries + "/" + SR.MAX_STEP_RETRIES + " 次");
+                        stripQueue.addLast(t);
+                        return false;
+                    }
+                    routeAfterStrip(t, GhostCraftEngine.Reason.STUCK);
+                    return false;
+                default:
+                    routeAfterStrip(t, mapStripReason(oc.halt()));
+                    return false;
+            }
+        }
+
+        /** Halt → 既有失败分类（绝不新造协议口径：全部落到 {@link GhostCraftEngine.Reason} 上）。 */
+        private static GhostCraftEngine.Reason mapStripReason(GhostStripEngine.Halt h) {
+            switch (h) {
+                case NO_AXE: return GhostCraftEngine.Reason.NO_AXE;
+                case SRC_LOCKED: return GhostCraftEngine.Reason.CHEST_LOCKED;
+                case NO_SPACE: return GhostCraftEngine.Reason.NO_SPACE;
+                case LIMIT: return GhostCraftEngine.Reason.LIMIT;
+                case DEADLINE: return GhostCraftEngine.Reason.DEADLINE;
+                case DEFER: return GhostCraftEngine.Reason.STUCK;
+                case NO_SOURCE:
+                default: return GhostCraftEngine.Reason.NO_MATERIAL;
+            }
+        }
+
+        /**
+         * 一个品种的去皮之路到头了：<b>还有配方可能</b>的（去皮只覆盖"斧子映射"这一条路）退回
+         * toCraft 走阶段 B 闸门；配方路也没有的，按去皮收手原因直接分类记账。
+         *
+         * <p>这条分流保证用户口径的"顺序"：搬运 → 去皮 → 合成 → 缺料/无配方，四步之后
+         * 才允许给一个品种盖「查无配方」或「凑不齐原料」的章。</p>
+         */
+        private void routeAfterStrip(Task t, GhostCraftEngine.Reason why) {
+            t.stripSources = null;
+            if (t.need <= 0) { closeTask(t); return; }
+            boolean recipePossible;
+            try {
+                recipePossible = GhostCraftEngine.hasAnyRecipe(this, t.probe.getItem());
+            } catch (Throwable e) {
+                recipePossible = false;
+            }
+            if (recipePossible) {
+                GhostDebug.line("      " + t.id + "：去皮这条路到头（"
+                        + (why == null ? "意外收手" : why.name()) + "），但还有工作台/石切配方可能 → 交阶段 B 定夺");
+                toCraft.add(t);
+                return;
+            }
+            closeShort(t, why == null ? GhostCraftEngine.Reason.NO_MATERIAL : why);
+            closeTask(t);
         }
 
         /** 阶段 A 收工、阶段 B 开工：重建索引 → <b>先用实物复扫把"缓存误判无货"的现货捞回搬运</b> → 剩下的才进配方闸门。 */
@@ -750,7 +928,7 @@ public final class TakeoverEngine {
                 GhostDebug.line("      ✔ " + task.id + " 结清：" + (task.need <= 0 ? "缺口已补满"
                         : "还缺 " + task.need + " 件（" + (task.lastWhy == null ? "照实记账" : task.lastWhy.label()) + "）")
                         + "；进度 " + doneTypes + "/" + totalTypes + " 种，阶段 "
-                        + (phase == Phase.MOVE ? "A 搬运" : "B 合成"));
+                        + (phase == Phase.MOVE ? "A 搬运" : (phase == Phase.STRIP ? "幽灵去皮" : "B 合成")));
             }
         }
 
@@ -773,6 +951,9 @@ public final class TakeoverEngine {
             } else if (why == GhostCraftEngine.Reason.CHEST_LOCKED) {
                 // r22：箱里有货却取不出，跟配方无关，绝不进「查无工作台配方」名单
                 result.chestLockedKinds.merge(task.id, task.need, Integer::sum);
+            } else if (why == GhostCraftEngine.Reason.NO_AXE) {
+                // 1.1.0：去皮止步于"没有合格斧子"——单列报告，别再和「查无配方」混在一起
+                result.noAxeKinds.merge(task.id, task.need, Integer::sum);
             } else if (why == GhostCraftEngine.Reason.STUCK || why == GhostCraftEngine.Reason.BUDGET) {
                 result.stuckKinds.merge(task.id, task.need, Integer::sum);
             } else if (why == GhostCraftEngine.Reason.NO_SPACE) {
@@ -969,6 +1150,50 @@ public final class TakeoverEngine {
             else result.toBackpackExtra += placedStack.getCount();
         }
 
+        /**
+         * <b>1.1.0</b>：掉线/换维度退场路径的挂账回投（正常收场走 {@link #flushLeftovers}，顺序相反）。
+         *
+         * <p>玩家背包在这两条路径上不可靠（退服时存档时机不定、换维度时对象马上重载），
+         * 所以这里<b>只投容器</b>：输出箱 → 已标记材料箱（都是世界方块实体，随区块存档，
+         * 写进去就是安全的）。仍安置不下的照 1.0.1 的记账纪律处理：不虚增任何账目，
+         * 逐件写进幽灵日志——投料账本没记它们、L 键缺口也还在，下次 V+M 会按实重算，
+         * 玩家顶多多跑一趟，绝不"静默清空当没发生过"。</p>
+         */
+        void flushOnExit() {
+            if (limbo.isEmpty()) return;
+            for (ItemStack st : new ArrayList<>(limbo)) {
+                limbo.remove(st);
+                if (st == null || st.isEmpty()) continue;
+                if (insertIntoAnyOutput(st, "退场回投") > 0 && st.isEmpty()) continue;
+                for (BlockPos pos : resolveChests()) {
+                    if (st.isEmpty()) break;
+                    IItemHandler h = resolveChest(player, pos);
+                    if (h == null) continue;
+                    ItemStack left;
+                    try {
+                        left = ItemHandlerHelper.insertItem(h, st.copy(), false);
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                    int got = st.getCount() - left.getCount();
+                    if (got > 0) {
+                        st.shrink(got);
+                        if (index != null) index.dirtyChest(indexOfChest(pos));
+                        GhostDebug.line("      退场回投：材料箱 " + GhostDebug.pos(pos) + " 收 " + got + " 件挂账");
+                    }
+                }
+                if (!st.isEmpty()) {
+                    GhostDebug.line("      [!!] 退场挂账 " + st.getCount() + " 件（"
+                            + GhostDebug.st(st) + "）输出箱与材料箱都满：按未交付记账，缺口仍在 L 列表里，"
+                            + "下次 V+M 会照实重算（绝不静默吞账）");
+                    result.skipped += st.getCount();
+                    result.inventoryFull = true;
+                    result.lostWarn = "有 " + st.getCount() + " 件挂账在退场时没能回投进容器，已按跳过记账（缺口未清）";
+                }
+            }
+            limbo.clear();
+        }
+
         void reAbsorbLimbo() {
             Iterator<ItemStack> it = limbo.iterator();
             while (it.hasNext()) {
@@ -1063,10 +1288,12 @@ public final class TakeoverEngine {
             List<Task> rest = new ArrayList<>();
             rest.addAll(moveQueue);
             rest.addAll(toCraft);
+            rest.addAll(stripQueue);
             rest.addAll(craftQueue);
             if (activeCraft != null) rest.add(activeCraft);
             moveQueue.clear();
             toCraft.clear();
+            stripQueue.clear();
             craftQueue.clear();
             for (Task t : rest) {
                 if (t.done) continue;
@@ -1099,7 +1326,19 @@ public final class TakeoverEngine {
             placedDirty = false;
             return new Packets.TakeoverProgress(key, doneTypes, totalTypes, result.written,
                     result.skipped, has, has ? placedList() : List.of(), craftSteps,
-                    phase == Phase.MOVE ? 0 : 1, result.noRecipeTypes);
+                    stageCode(), result.noRecipeTypes);
+        }
+
+        /**
+         * 网络阶段号（1.1.0 口径，<b>协议号与载荷字段一概不动</b>）：
+         * 0 = 搬运、1 = 合成、2 = 去皮。1 的历史语义原样保留，去皮只新增 2。
+         */
+        int stageCode() {
+            return switch (phase) {
+                case MOVE -> 0;
+                case STRIP -> 2;
+                case CRAFT -> 1;
+            };
         }
     }
 
@@ -1120,6 +1359,13 @@ public final class TakeoverEngine {
         boolean lockReleased;
         /** 非空 = 这一种正在走合成阶段。 */
         GhostCraftEngine.Job job;
+        /**
+         * <b>1.1.0</b>：非空 = 这一种在走幽灵去皮（{@link StripMap} 反查表给出的来源清单，
+         * 按注册表 id 固定排序，选择可复现）。
+         */
+        java.util.List<Item> stripSources;
+        /** <b>1.1.0</b>：去皮连续改期次数（与合成同款封顶 {@code SR.MAX_STEP_RETRIES}）。 */
+        int stripRetries;
         /** 已经占用了几个 tick（日志用）。 */
         int ticks;
         /** 结清时欠账的原因（分类报告用）。 */
@@ -1156,6 +1402,18 @@ public final class TakeoverEngine {
         final Map<String, Integer> craftFails = new HashMap<>();
         final Map<String, String> craftWhy = new HashMap<>();
         // ---- r14 第 4 点：退出时按原因分类，玩家一眼知道是「没配方」还是「料不够」 ----
+        // r28：本会话是否真跑过去皮轮（决定「查无配方」那句报告的措辞）
+        boolean stripTried;
+        /** 去皮阶段交付的件数（closed：随身/输出箱/挂账都算离开流程）。 */
+        int strippedUnits;
+        /** 其中真实进随身存放处、已计投料账本的件数。 */
+        int strippedCredited;
+        /** 去皮过程中用断的斧子把数（报告用，玩家该知道工具损耗了）。 */
+        int axeBroken;
+        /** 去皮真实离开箱子的原料件数（{@code craftConsumed} 里属于去皮的那一段，报告分开写）。 */
+        int stripConsumed;
+        /** 因"没有合格斧子"止步的品种（单独列报，与「查无配方」区分开）。 */
+        final Map<String, Integer> noAxeKinds = new HashMap<>();
         /** 查无工作台/石切配方（去皮原木这类要工具加工的）。 */
         final Map<String, Integer> noRecipeKinds = new HashMap<>();
         /** r22：实扫确认箱里有现货、但容器一件都取不出（只读格口/拒提取）——与配方无关，单独报。 */
@@ -1181,8 +1439,15 @@ public final class TakeoverEngine {
                         + " 个容器取料（建议用手上的标记物标箱，默认是金锄；详见配置 restock.searchRadius）");
             }
             if (!noRecipeKinds.isEmpty()) {
-                appendNote(sb, "查无工作台配方 " + noRecipeKinds.size() + " 种（需工具加工，如去皮原木）："
-                        + nameList(noRecipeKinds));
+                appendNote(sb, "查无工作台配方 " + noRecipeKinds.size() + " 种"
+                        + (stripTried ? "（幽灵去皮也试过了：箱里没对应未去皮原木，或斧子不合规则）"
+                                        : "（需工具加工，如去皮原木）")
+                        + "：" + nameList(noRecipeKinds));
+            }
+            if (!noAxeKinds.isEmpty()) {
+                appendNote(sb, "去皮缺合格斧子 " + noAxeKinds.size() + " 种（主物品栏 36 格+副手内："
+                        + "原版木/石/铁/金斧允许用断；钻石/下界合金/模组斧需剩余耐久 ≥ "
+                        + (SR.STRIP_PROTECT_MIN_REMAIN + 1) + "）：" + nameList(noAxeKinds));
             }
             if (!chestLockedKinds.isEmpty()) {
                 appendNote(sb, "箱里有现货但取不出 " + chestLockedKinds.size()
@@ -1202,8 +1467,13 @@ public final class TakeoverEngine {
                 appendNote(sb, "未处理 " + unfinished.size() + " 种：" + nameList(unfinished));
             }
             if (cappedPieces > 0) appendNote(sb, "件数额度用尽，还差 " + cappedPieces + " 件");
-            if (craftTried && craftConsumed > 0) {
-                appendNote(sb, "幽灵合成消耗原料 " + craftConsumed + " 件（直接搬运 " + moved + " 件）");
+            if (craftTried && craftConsumed - stripConsumed > 0) {
+                appendNote(sb, "幽灵合成消耗原料 " + (craftConsumed - stripConsumed) + " 件（直接搬运 " + moved + " 件）");
+            }
+            if (strippedUnits > 0 || stripConsumed > 0) {
+                appendNote(sb, "幽灵去皮消耗未去皮原木 " + stripConsumed + " 件 → 交付去皮产物 " + strippedUnits
+                        + " 件（进随身存放处计账 " + strippedCredited + " 件"
+                        + (axeBroken > 0 ? "，用断斧子 " + axeBroken + " 把" : "") + "）");
             }
             // 溢出与余料的去向必须在总结里看得见，否则玩家会以为东西"凭空多了/少了"
             if (toOutputs > 0 || toBackpackExtra > 0 || toLimbo > 0) {

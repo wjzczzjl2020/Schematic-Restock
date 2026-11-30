@@ -134,6 +134,23 @@ public final class SR {
     /** 一个配料格最多试这么多种「代表物品」（标签样品的可合成变体可能几十个）。 */
     public static final int PLAN_MAX_MEMBERS = 12;
 
+    // ---------------- 幽灵去皮（1.1.0 新增） ----------------
+
+    /**
+     * 单 tick 一个品种最多去皮几件。
+     * <b>刻意远小于搬运上限 {@link #MAX_MOVE_PER_TICK}</b>（用户口径：不许因为搬运能一 tick
+     * 过 512 件就逐件跑 512 轮「取料→扣耐久→交付」完整转换）——去皮每件要走三次真实容器
+     * 操作加一次原版耐久结算，16 件已经把单 tick 的耗时压在亚毫秒级。
+     */
+    public static final int STRIP_MAX_PER_TICK = 16;
+    /** 一手去皮的耗时闸门（2 毫秒）：到点收手、排尾续，绝不把主线程钉在某一个品种上。 */
+    public static final long STRIP_TICK_BUDGET_NS = 2_000_000L;
+    /**
+     * 保护组（钻石/下界合金/模组斧）的耐久地板：单次最坏扣 1 点后剩余必须仍 <b>≥</b> 这个数，
+     * 即上手时至少 {@code +1}（正好剩 50 不可用，剩 51 可用）。
+     */
+    public static final int STRIP_PROTECT_MIN_REMAIN = 50;
+
     // ---------------- 预算（r14：第 1、2 点的核心） ----------------
 
     /**

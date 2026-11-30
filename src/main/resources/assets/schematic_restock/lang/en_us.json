@@ -20,6 +20,7 @@
   "hud.none": "No Forgematica shortfall detected",
   "hud.running": "%s %s/%s kinds · %s items placed",
   "hud.phase_a": "Phase A moving",
+  "hud.phase_strip": "Ghost stripping",
   "hud.phase_b": "Phase B crafting",
   "hud.craft": "%s crafts",
   "hud.norec": "%s kinds no-recipe",

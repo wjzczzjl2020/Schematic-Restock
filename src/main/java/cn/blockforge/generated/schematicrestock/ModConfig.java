@@ -10,7 +10,7 @@ import net.neoforged.neoforge.common.ModConfigSpec;
  * 通用配置 —— {@code .minecraft/config/schematic_restock-common.toml}（NeoForge {@code ModConfigSpec}，
  * {@code Type.COMMON}：单机的一个文件管两端，专用服务器只认服务端自己那一份）。
  *
- * <p>这里暴露的是玩家最该自己调的八个闸门（标记物一项 + 建造四项 + 补料三项）；其余内部节流
+ * <p>这里暴露的是玩家最该自己调的九个闸门（标记物一项 + 建造四项 + 补料四项）；其余内部节流
  * （时间预算、槽位上限、会话寿命之类）刻意<b>不</b>进配置——它们和引擎的判定是一体的，
  * 改错一个就是一次"有货不拿"级别的血案，出问题请优先看排障日志而不是调数字。</p>
  *
@@ -39,6 +39,7 @@ public final class ModConfig {
     public static final ReplacePolicy DEFAULT_REPLACE_POLICY = ReplacePolicy.AIR;
     public static final int DEFAULT_CRAFT_MAX_DEPTH = 4;
     public static final int DEFAULT_RESTOCK_SEARCH_RADIUS = 16;
+    public static final boolean DEFAULT_GHOST_STRIP = true;
     public static final boolean DEFAULT_USE_VANILLA_MARKER = true;
     public static final String DEFAULT_MARKER_ITEM_ID = "minecraft:golden_hoe";
 
@@ -50,6 +51,7 @@ public final class ModConfig {
     public static final ModConfigSpec.EnumValue<ReplacePolicy> BUILD_REPLACE_POLICY;
     public static final ModConfigSpec.IntValue RESTOCK_CRAFT_DEPTH;
     public static final ModConfigSpec.IntValue RESTOCK_SEARCH_RADIUS;
+    public static final ModConfigSpec.BooleanValue RESTOCK_GHOST_STRIP;
 
     static final ModConfigSpec SPEC;
 
@@ -149,6 +151,21 @@ public final class ModConfig {
                         "storage wall properly and this knob stops mattering. 0 disables the fallback entirely.",
                         "Range 0..64. Default 16.")
                 .defineInRange("searchRadius", 16, 0, 64);
+
+        RESTOCK_GHOST_STRIP = B
+                .comment(
+                        "Ghost stripping (new in 1.1.0): when the schematic still misses STRIPPED wood blocks after",
+                        "moving every ready-made one, the mod takes the matching unstripped logs / wood / stems from",
+                        "your MARKED material chests and converts them in memory, using an axe from your 36-slot",
+                        "inventory or offhand as the medium - strictly following the axe-stripping mappings that really",
+                        "exist in this game (vanilla table + neoforge:strippables data map, so modded pairs work too).",
+                        "Nothing in the world is touched: no block is placed, no GUI opens, no item entity spawns.",
+                        "Axe rules: vanilla wooden/stone/iron/gold axes are allowed to wear down and break;",
+                        "diamond / netherite / modded axes only join when they keep at least 50 durability AFTER the",
+                        "worst-case single strip (so 51+ now, exactly 50 refuses). Unbreaking applies as vanilla.",
+                        "Turn this off to go back to the old behaviour (stripped blocks then report 'no recipe').",
+                        "Default true.")
+                .define("ghostStrip", true);
 
         B.pop();
 
@@ -269,6 +286,17 @@ public final class ModConfig {
     public static int restockSearchRadius() {
         int v = readInt(RESTOCK_SEARCH_RADIUS, DEFAULT_RESTOCK_SEARCH_RADIUS);
         return v < 0 ? 0 : Math.min(v, 64);
+    }
+
+    /**
+     * 幽灵去皮开关（{@code restock.ghostStrip}，1.1.0 新增，默认开）。
+     *
+     * <p>关掉后缺口里的去皮木种回到旧口径：阶段 B 配方闸门直接判「查无工作台配方」。
+     * 开着时去皮只在阶段 A（搬运）榨干现货之后、阶段 B（合成）之前插队跑一轮，
+     * 判定与账目细节见 {@link GhostStripEngine} 的类注释。</p>
+     */
+    public static boolean ghostStripEnabled() {
+        return readBool(RESTOCK_GHOST_STRIP, DEFAULT_GHOST_STRIP);
     }
 
     /**

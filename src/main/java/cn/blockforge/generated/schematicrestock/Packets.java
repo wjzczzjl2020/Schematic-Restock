@@ -158,6 +158,7 @@ public final class Packets {
     // ---------- S2C：搬运进度（服务端按 tick 推进，节流下发） ----------
     // placedSnapshot 非空时携带「本会话累计真实投料」的每品种快照，客户端据此增量喂缺口账本。
     // r14 新增两位：phase（0 = 阶段 A 搬运，1 = 阶段 B 合成）、noRecipe（已判定「查无工作台配方」的种类数）。
+    // 1.1.0：phase 新增取值 2 = 幽灵去皮。<b>协议号与载荷字段都没有动</b>，老客户端拿到 2 只会显示成合成文案，不会崩。
     public record TakeoverProgress(long sessionKey, int typesDone, int typesTotal, int moved, int skipped,
                                    boolean hasPlacedSnapshot, List<Entry> placedSnapshot, int craftSteps,
                                    int phase, int noRecipeTypes)

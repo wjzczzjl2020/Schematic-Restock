@@ -18,6 +18,7 @@
   "hud.none": "未识别到 Forgematica 缺口",
   "hud.running": "%s %s/%s 种 · 已投 %s 件",
   "hud.phase_a": "阶段A 搬运",
+  "hud.phase_strip": "幽灵去皮",
   "hud.phase_b": "阶段B 合成",
   "hud.craft": "合成 %s 手",
   "hud.norec": "无配方 %s 种",
